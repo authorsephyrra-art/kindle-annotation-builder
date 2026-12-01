@@ -232,15 +232,15 @@ function cleanLines(value) {
 }
 
 function extractQuotedPhrases(value) {
-  const source = value || "";
-  const matches = [...source.matchAll(/["“]([\s\S]+?)["”]/g)]
-    .map((match) => normalizeText(match[1]))
-    .filter(Boolean);
-
-  if (matches.length) return matches;
-
-  const fallback = stripOuterQuotes(source.trim());
-  return fallback ? [normalizeText(fallback)] : [];
+  return cleanLines(value).flatMap((line) => {
+    // One phrase per line, or multiple fully quoted phrases on one line.
+    const matches = [...line.matchAll(/["“]([^"“”]+)["”]/g)];
+    const remainder = line.replace(/["“]([^"“”]+)["”]/g, "").trim();
+    if (matches.length && !remainder) {
+      return matches.map((match) => normalizeText(match[1])).filter(Boolean);
+    }
+    return [normalizeText(stripOuterQuotes(line))].filter(Boolean);
+  });
 }
 
 function splitWriteInstructions(value) {
@@ -367,11 +367,11 @@ function parseSpec(specText, genreKey = "regency") {
       return;
     }
 
-    const underlineMatch = line.match(/^Dotted underline:\s*(.*)$/i);
+    const underlineMatch = line.match(/^(?:([A-Za-z ]+?)\s+)?Dotted underlines?:\s*(.*)$/i);
     if (underlineMatch) {
       pushCurrent();
-      current = { type: "underline", content: [] };
-      if (underlineMatch[1]?.trim()) current.content.push(underlineMatch[1].trim());
+      current = { type: "underline", color: guessNoteColor(underlineMatch[1], "neonPink"), content: [] };
+      if (underlineMatch[2]?.trim()) current.content.push(underlineMatch[2].trim());
       return;
     }
 
@@ -413,7 +413,7 @@ function parseSpec(specText, genreKey = "regency") {
 
     if (section.type === "underline") {
       extractQuotedPhrases(section.content).forEach((phrase) => {
-        underlineEntries.push({ phrase });
+        underlineEntries.push({ phrase, color: section.color || "neonPink" });
       });
     }
 
@@ -529,12 +529,18 @@ function buildCharacterMap(passage, highlightItems, underlineItems) {
   return paragraphs.map((paragraph) => {
     const ranges = [...findRanges(paragraph, highlightItems, "highlight"), ...findRanges(paragraph, underlineItems, "underline")];
 
-    return [...paragraph].map((ch, index) => {
+    return paragraph.split("").map((ch, index) => {
       const underline = ranges.find((range) => range.type === "underline" && index >= range.start && index < range.end);
       const highlight = ranges.find((range) => range.type === "highlight" && index >= range.start && index < range.end);
-      const range = underline || highlight;
+      const range = highlight || underline;
 
-      return { ch, type: range?.type || null, phrase: range?.phrase || null, color: range?.color || null, rangeId: range?.id || null };
+      return { ch, type: range?.type || null, phrase: range?.phrase || null,
+        color: range?.color || null, rangeId: range?.id || null,
+        highlightColor: highlight ? (highlight.color || "yellow") : null,
+        underlineColor: underline ? (underline.color || "neonPink") : null,
+        underlineId: underline?.id || null,
+        underlinePhrase: underline?.phrase || null };
+
     });
   });
 }
@@ -587,26 +593,15 @@ function wrapLines(ctx, paragraphMaps, maxWidth) {
 
 function lineToRuns(line) {
   const runs = [];
-  let text = "";
-  let type = line[0]?.type || null;
-  let phrase = line[0]?.phrase || null;
-  let color = line[0]?.color || null;
-  let rangeId = line[0]?.rangeId || null;
-
-  line.forEach((item) => {
-    const changed = item.type !== type || item.rangeId !== rangeId;
-    if (changed && text) {
-      runs.push({ text, type, phrase, color, rangeId });
-      text = "";
-      type = item.type;
-      phrase = item.phrase;
-      color = item.color;
-      rangeId = item.rangeId;
+  for (const item of line) {
+    const last = runs[runs.length - 1];
+    if (last && last.rangeId === item.rangeId && last.underlineId === item.underlineId) {
+      last.text += item.ch;
+    } else {
+      const { ch, ...style } = item;
+      runs.push({ ...style, text: ch });
     }
-    text += item.ch;
-  });
-
-  if (text) runs.push({ text, type, phrase, color, rangeId });
+  }
   return runs;
 }
 
@@ -782,6 +777,9 @@ function measureDocument(doc) {
       const width = ctx.measureText(run.text).width;
       if (run.type === "highlight" || run.type === "underline") {
         hitBoxes.push({ ...run, x: cursor, y: y - layout.fontSize, width, height: layout.fontSize + 14, lineIndex: visualLineIndex });
+        if (run.underlinePhrase && run.underlinePhrase !== run.phrase) {
+          hitBoxes.push({ ...run, phrase: run.underlinePhrase, x: cursor, y: y - layout.fontSize, width, height: layout.fontSize + 14, lineIndex: visualLineIndex });
+        }
       }
       cursor += width;
     });
@@ -907,23 +905,31 @@ function drawText(ctx, doc) {
     runs.forEach((run) => {
       const width = ctx.measureText(run.text).width;
 
-      if (run.type === "highlight") {
-        const fill = HIGHLIGHT_COLORS[run.color || doc.defaultHighlightColor || "yellow"]?.fill || HIGHLIGHT_COLORS.yellow.fill;
+      if (run.highlightColor) {
+        const fill = HIGHLIGHT_COLORS[run.highlightColor || doc.defaultHighlightColor || "yellow"]?.fill || HIGHLIGHT_COLORS.yellow.fill;
         ctx.fillStyle = fill;
         const highlightHeight = layout.fontSize + Number(doc.highlightPadding ?? 8);
         ctx.fillRect(cursor - 3, y - layout.fontSize + 6, width + 6, highlightHeight);
       }
 
+      cursor += width;
+    });
+
+    cursor = layout.textX;
+    runs.forEach((run) => {
+      const width = ctx.measureText(run.text).width;
       ctx.fillStyle = theme.text;
       ctx.fillText(run.text, cursor, y);
 
-      if (run.type === "underline") {
+      if (run.underlineColor) {
         ctx.save();
-        ctx.strokeStyle = NOTE_COLORS.neonPink.ink;
-        ctx.shadowColor = NOTE_COLORS.neonPink.glow;
+        const underlineInk = NOTE_COLORS[run.underlineColor] || NOTE_COLORS.neonPink;
+        ctx.strokeStyle = underlineInk.ink;
+        ctx.shadowColor = underlineInk.glow;
         ctx.shadowBlur = 7;
         ctx.lineWidth = 3;
-        ctx.setLineDash([4, 8]);
+        ctx.lineCap = "round";
+        ctx.setLineDash([1, 9]);
         ctx.beginPath();
         ctx.moveTo(cursor, y + 9);
         ctx.lineTo(cursor + width, y + 9);
